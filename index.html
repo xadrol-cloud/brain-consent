@@ -1,0 +1,139 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://owklzalfbobsrmittqsj.supabase.co; form-action 'none'; base-uri 'none'">
+<title>Authorize access to the brain</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0; padding: 2rem 1rem; display: flex; justify-content: center; }
+  main { width: 100%; max-width: 34rem; }
+  h1 { font-size: 1.35rem; margin: 0 0 .25rem; }
+  .sub { opacity: .7; margin: 0 0 1.5rem; }
+  label { display: block; margin: 0 0 .75rem; font-weight: 600; }
+  input { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem; padding: .55rem .6rem; font: inherit; border: 1px solid #8884; border-radius: 6px; background: transparent; color: inherit; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .4rem 1rem; margin: 0 0 1.25rem; }
+  dt { font-weight: 600; opacity: .7; }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  .warn { border-left: 3px solid #d9822b; background: #d9822b1a; padding: .6rem .8rem; border-radius: 4px; font-weight: 600; }
+  button { font: inherit; padding: .55rem 1.1rem; border-radius: 6px; border: 1px solid #8886; cursor: pointer; margin-right: .5rem; }
+  #approve { background: #1a7f4b; border-color: #1a7f4b; color: #fff; }
+  #status { min-height: 1.5rem; opacity: .8; }
+  [hidden] { display: none !important; }
+</style>
+<main>
+  <h1>Authorize connection</h1>
+  <p class="sub">An application is requesting access to your cloud brain.</p>
+  <p id="status" role="status"></p>
+
+  <section id="signin" hidden>
+    <label>Email
+      <input id="email" type="email" autocomplete="username" autocapitalize="off" spellcheck="false">
+    </label>
+    <label>Password
+      <input id="password" type="password" autocomplete="current-password">
+    </label>
+    <button id="signin-btn" type="button">Sign in</button>
+  </section>
+
+  <section id="details" hidden>
+    <dl>
+      <dt>Application</dt><dd id="client-name"></dd>
+      <dt>Redirect URI</dt><dd id="redirect-uri"></dd>
+      <dt>Scopes</dt><dd id="scopes"></dd>
+      <dt>Account</dt><dd id="user-email"></dd>
+    </dl>
+    <p class="warn">Only approve if you just initiated this connection yourself.</p>
+    <button id="approve" type="button">Approve</button>
+    <button id="deny" type="button">Deny</button>
+  </section>
+</main>
+<script>
+(function () {
+  "use strict";
+
+  // Clickjacking guard. CSP frame-ancestors is ignored in a <meta> tag and
+  // GitHub Pages cannot send X-Frame-Options, so this is the only defence
+  // available: refuse to run the flow at all inside a frame.
+  if (window.top !== window.self) {
+    document.documentElement.textContent = "This page cannot be displayed in a frame.";
+    return;
+  }
+
+  var SUPABASE_URL = "https://owklzalfbobsrmittqsj.supabase.co";
+  var ANON_KEY = "sb_publishable_3UVOo5aGvcbGmNoqq0wZ1g_s3m2bMEp";
+
+  // Read client-side so the id never touches server-rendered markup.
+  var authorizationId = new URLSearchParams(location.search).get("authorization_id") || "";
+  var accessToken = "";
+
+  function el(id) { return document.getElementById(id); }
+  // The ONLY DOM sink in this page. Server-supplied, attacker-controllable
+  // strings (client name, redirect_uri, scope) go through here and nowhere else.
+  function setText(id, value) { el(id).textContent = (value === null || value === undefined) ? "" : String(value); }
+  function setStatus(msg) { setText("status", msg); }
+
+  function headers() {
+    var h = { "apikey": ANON_KEY, "Content-Type": "application/json" };
+    if (accessToken) { h["Authorization"] = "Bearer " + accessToken; }
+    return h;
+  }
+
+  function readJson(res) { return res.json().catch(function () { return {}; }); }
+
+  function signIn() {
+    setStatus("Signing in...");
+    return fetch(SUPABASE_URL + "/auth/v1/token?grant_type=password", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ email: el("email").value, password: el("password").value })
+    }).then(readJson).then(function (body) {
+      if (!body || !body.access_token) { setStatus("Sign-in failed. Check the email and password."); return; }
+      accessToken = body.access_token;
+      el("signin").hidden = true;
+      return loadDetails();
+    }).catch(function () { setStatus("Sign-in failed (network error)."); });
+  }
+
+  function loadDetails() {
+    setStatus("Loading the authorization request...");
+    return fetch(SUPABASE_URL + "/auth/v1/oauth/authorizations/" + encodeURIComponent(authorizationId), {
+      headers: headers()
+    }).then(readJson).then(function (body) {
+      if (!body) { setStatus("Could not load this authorization request."); return; }
+      // Consent already on file: the server hands back only a redirect_url.
+      if (body.redirect_url && !body.authorization_id) { location.assign(body.redirect_url); return; }
+      if (!body.authorization_id) { setStatus("Could not load this authorization request."); return; }
+      var client = body.client || {};
+      setText("client-name", client.name || client.client_name || "(unnamed client)");
+      setText("redirect-uri", body.redirect_uri);
+      setText("scopes", body.scope);
+      setText("user-email", body.user && body.user.email);
+      el("details").hidden = false;
+      setStatus("");
+    }).catch(function () { setStatus("Could not load this authorization request (network error)."); });
+  }
+
+  function decide(action) {
+    setStatus(action === "approve" ? "Approving..." : "Denying...");
+    return fetch(SUPABASE_URL + "/auth/v1/oauth/authorizations/" + encodeURIComponent(authorizationId) + "/consent", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ action: action })
+    }).then(readJson).then(function (body) {
+      if (!body || !body.redirect_url) { setStatus("Could not record your decision."); return; }
+      location.assign(body.redirect_url);
+    }).catch(function () { setStatus("Could not record your decision (network error)."); });
+  }
+
+  el("signin-btn").addEventListener("click", signIn);
+  el("approve").addEventListener("click", function () { decide("approve"); });
+  el("deny").addEventListener("click", function () { decide("deny"); });
+  el("password").addEventListener("keydown", function (e) { if (e.key === "Enter") { signIn(); } });
+
+  if (!authorizationId) {
+    setStatus("No authorization_id in the URL. Start the connection from the client application.");
+  } else {
+    el("signin").hidden = false;
+    setStatus("Sign in to review this request.");
+  }
+})();
+</script>
