@@ -17,6 +17,9 @@
   button { font: inherit; padding: .55rem 1.1rem; border-radius: 6px; border: 1px solid #8886; cursor: pointer; margin-right: .5rem; }
   #approve { background: #1a7f4b; border-color: #1a7f4b; color: #fff; }
   #status { min-height: 1.5rem; opacity: .8; }
+  #status.error { color: #c0392b; font-weight: 600; opacity: 1; }
+  .hint { font-size: .9rem; opacity: .75; margin-top: 1.25rem; border-top: 1px solid #8883; padding-top: .9rem; }
+  button.link { font: inherit; font-size: .9rem; background: none; border: none; padding: 0; margin: 0; color: inherit; text-decoration: underline; cursor: pointer; }
   [hidden] { display: none !important; }
 </style>
 <main>
@@ -45,6 +48,10 @@
     <button id="approve" type="button">Approve</button>
     <button id="deny" type="button">Deny</button>
   </section>
+
+  <p id="expired" class="hint" hidden>Authorization requests expire after a few minutes. Nothing is broken and nothing was approved &mdash; close this tab, then click Connect again in Claude. This device is remembered, so the next one is a single click.</p>
+
+  <p id="remembered" class="hint" hidden>Signed in as <span id="remembered-email"></span> on this device. <button id="forget" type="button" class="link">Forget this device</button></p>
 </main>
 <script>
 (function () {
@@ -65,11 +72,40 @@
   var authorizationId = new URLSearchParams(location.search).get("authorization_id") || "";
   var accessToken = "";
 
+  var STORE_KEY = "brain-consent-device";
+
   function el(id) { return document.getElementById(id); }
   // The ONLY DOM sink in this page. Server-supplied, attacker-controllable
   // strings (client name, redirect_uri, scope) go through here and nowhere else.
   function setText(id, value) { el(id).textContent = (value === null || value === undefined) ? "" : String(value); }
-  function setStatus(msg) { setText("status", msg); }
+  function setStatus(msg) { setText("status", msg); el("status").classList.remove("error"); }
+  function setError(msg) { setText("status", msg); el("status").classList.add("error"); }
+
+  // Only the refresh token is persisted - never the access token, never the
+  // password. Storage can throw (private mode, disabled cookies); every call is
+  // guarded so a storage failure degrades to "type the password" rather than
+  // breaking the page.
+  function loadDevice() {
+    try { return JSON.parse(localStorage.getItem(STORE_KEY) || "null"); } catch (e) { return null; }
+  }
+  function saveDevice(body) {
+    try {
+      if (!body || !body.refresh_token) { return; }
+      localStorage.setItem(STORE_KEY, JSON.stringify({
+        refresh_token: body.refresh_token,
+        email: (body.user && body.user.email) || ""
+      }));
+    } catch (e) { /* non-fatal */ }
+  }
+  function forgetDevice() {
+    try { localStorage.removeItem(STORE_KEY); } catch (e) { /* non-fatal */ }
+  }
+
+  function showRemembered() {
+    var device = loadDevice();
+    el("remembered").hidden = !device;
+    if (device) { setText("remembered-email", device.email || "this account"); }
+  }
 
   function headers() {
     var h = { "apikey": ANON_KEY, "Content-Type": "application/json" };
@@ -77,63 +113,145 @@
     return h;
   }
 
-  function readJson(res) { return res.json().catch(function () { return {}; }); }
+  // Every call returns {status, body} so failures can be explained by status
+  // instead of collapsing into one generic message.
+  function request(method, url, payload) {
+    var init = { method: method, headers: headers() };
+    if (payload !== undefined) { init.body = JSON.stringify(payload); }
+    return fetch(url, init).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (body) {
+        return { status: res.status, ok: res.ok, body: body || {} };
+      });
+    });
+  }
+
+  // GoTrue answers a spent or timed-out authorization with 404
+  // oauth_authorization_not_found. That is the single most likely thing to go
+  // wrong here, and it is not an error the user can fix by retrying THIS page -
+  // so it gets its own explanation and its own recovery instruction.
+  function isDeadRequest(r) {
+    return r.status === 404 || (r.body && r.body.error_code === "oauth_authorization_not_found");
+  }
+
+  function showDead() {
+    setError("This authorization request has expired or was already used.");
+    el("signin").hidden = true;
+    el("details").hidden = true;
+    el("expired").hidden = false;
+  }
+
+  function explain(r, what) {
+    if (r.status === 401 || r.status === 403) {
+      // The stored refresh token is no longer good for anything.
+      forgetDevice();
+      showRemembered();
+      return "Your saved sign-in is no longer valid. Sign in again to continue.";
+    }
+    var detail = (r.body && (r.body.msg || r.body.error_description || r.body.error)) || "";
+    return what + " (HTTP " + r.status + (detail ? ": " + detail : "") + ").";
+  }
 
   function signIn() {
+    var email = el("email").value.trim();
+    var password = el("password").value;
+    if (!email || !password) { setError("Enter the email and password."); return; }
     setStatus("Signing in...");
-    return fetch(SUPABASE_URL + "/auth/v1/token?grant_type=password", {
-      method: "POST",
-      headers: headers(),
-      body: JSON.stringify({ email: el("email").value, password: el("password").value })
-    }).then(readJson).then(function (body) {
-      if (!body || !body.access_token) { setStatus("Sign-in failed. Check the email and password."); return; }
-      accessToken = body.access_token;
-      el("signin").hidden = true;
-      return loadDetails();
-    }).catch(function () { setStatus("Sign-in failed (network error)."); });
+    return request("POST", SUPABASE_URL + "/auth/v1/token?grant_type=password", { email: email, password: password })
+      .then(function (r) {
+        if (!r.ok || !r.body.access_token) {
+          setError(r.status === 400 ? "Sign-in failed. Check the email and password." : explain(r, "Sign-in failed"));
+          return;
+        }
+        accessToken = r.body.access_token;
+        saveDevice(r.body);
+        showRemembered();
+        el("signin").hidden = true;
+        el("password").value = "";
+        return loadDetails();
+      })
+      .catch(function () { setError("Sign-in failed: could not reach Supabase. Check your connection."); });
+  }
+
+  // Silent path: mint a fresh access token from the stored refresh token so an
+  // approval costs one click and never races the expiry window.
+  function resumeDevice(device) {
+    setStatus("Restoring your session...");
+    return request("POST", SUPABASE_URL + "/auth/v1/token?grant_type=refresh_token", { refresh_token: device.refresh_token })
+      .then(function (r) {
+        if (!r.ok || !r.body.access_token) {
+          forgetDevice();
+          showRemembered();
+          promptSignIn("Your saved sign-in expired. Sign in to review this request.");
+          return;
+        }
+        accessToken = r.body.access_token;
+        saveDevice(r.body);   // refresh tokens rotate; keep the newest
+        return loadDetails();
+      })
+      .catch(function () {
+        promptSignIn("Could not reach Supabase to restore your session. Sign in to continue.");
+      });
+  }
+
+  function promptSignIn(msg) {
+    el("signin").hidden = false;
+    setStatus(msg);
   }
 
   function loadDetails() {
     setStatus("Loading the authorization request...");
-    return fetch(SUPABASE_URL + "/auth/v1/oauth/authorizations/" + encodeURIComponent(authorizationId), {
-      headers: headers()
-    }).then(readJson).then(function (body) {
-      if (!body) { setStatus("Could not load this authorization request."); return; }
-      // Consent already on file: the server hands back only a redirect_url.
-      if (body.redirect_url && !body.authorization_id) { location.assign(body.redirect_url); return; }
-      if (!body.authorization_id) { setStatus("Could not load this authorization request."); return; }
-      var client = body.client || {};
-      setText("client-name", client.name || client.client_name || "(unnamed client)");
-      setText("redirect-uri", body.redirect_uri);
-      setText("scopes", body.scope);
-      setText("user-email", body.user && body.user.email);
-      el("details").hidden = false;
-      setStatus("");
-    }).catch(function () { setStatus("Could not load this authorization request (network error)."); });
+    return request("GET", SUPABASE_URL + "/auth/v1/oauth/authorizations/" + encodeURIComponent(authorizationId))
+      .then(function (r) {
+        if (isDeadRequest(r)) { showDead(); return; }
+        if (!r.ok) { setError(explain(r, "Could not load this authorization request")); return; }
+        // Consent already on file: the server hands back only a redirect_url.
+        if (r.body.redirect_url && !r.body.authorization_id) { location.assign(r.body.redirect_url); return; }
+        if (!r.body.authorization_id) { setError("Could not load this authorization request (unexpected response)."); return; }
+        var client = r.body.client || {};
+        setText("client-name", client.name || client.client_name || "(unnamed client)");
+        setText("redirect-uri", r.body.redirect_uri);
+        setText("scopes", r.body.scope);
+        setText("user-email", r.body.user && r.body.user.email);
+        el("details").hidden = false;
+        setStatus("");
+      })
+      .catch(function () { setError("Could not reach Supabase to load this request. Check your connection."); });
   }
 
   function decide(action) {
     setStatus(action === "approve" ? "Approving..." : "Denying...");
-    return fetch(SUPABASE_URL + "/auth/v1/oauth/authorizations/" + encodeURIComponent(authorizationId) + "/consent", {
-      method: "POST",
-      headers: headers(),
-      body: JSON.stringify({ action: action })
-    }).then(readJson).then(function (body) {
-      if (!body || !body.redirect_url) { setStatus("Could not record your decision."); return; }
-      location.assign(body.redirect_url);
-    }).catch(function () { setStatus("Could not record your decision (network error)."); });
+    return request("POST", SUPABASE_URL + "/auth/v1/oauth/authorizations/" + encodeURIComponent(authorizationId) + "/consent", { action: action })
+      .then(function (r) {
+        if (isDeadRequest(r)) { showDead(); return; }
+        if (!r.ok || !r.body.redirect_url) { setError(explain(r, "Could not record your decision")); return; }
+        location.assign(r.body.redirect_url);
+      })
+      .catch(function () { setError("Could not reach Supabase to record your decision. Check your connection."); });
   }
 
   el("signin-btn").addEventListener("click", signIn);
   el("approve").addEventListener("click", function () { decide("approve"); });
   el("deny").addEventListener("click", function () { decide("deny"); });
   el("password").addEventListener("keydown", function (e) { if (e.key === "Enter") { signIn(); } });
+  el("email").addEventListener("keydown", function (e) { if (e.key === "Enter") { el("password").focus(); } });
+  el("forget").addEventListener("click", function () {
+    forgetDevice();
+    showRemembered();
+    setStatus("This device was forgotten. Sign in to continue.");
+    el("signin").hidden = false;
+  });
+
+  showRemembered();
 
   if (!authorizationId) {
-    setStatus("No authorization_id in the URL. Start the connection from the client application.");
+    setError("No authorization_id in the URL. Start the connection from Claude, not by opening this page directly.");
   } else {
-    el("signin").hidden = false;
-    setStatus("Sign in to review this request.");
+    var device = loadDevice();
+    if (device && device.refresh_token) {
+      resumeDevice(device);
+    } else {
+      promptSignIn("Sign in to review this request.");
+    }
   }
 })();
 </script>
